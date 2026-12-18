@@ -23,6 +23,7 @@ import pytest
 try:
     import nbformat
     import tornado
+    import tornado.ioloop
     import tornado.testing
     from jupyter_server._version import version_info
     from jupyter_server.auth import Authorizer
@@ -33,6 +34,7 @@ try:
     from tornado.httpclient import HTTPClientError
     from tornado.websocket import WebSocketHandler
     from traitlets.config import Config
+    from zmq.eventloop.zmqstream import ZMQStream
 
     is_v2 = version_info[0] == 2
 
@@ -402,6 +404,46 @@ def jp_create_notebook(jp_root_dir):
     return inner
 
 
+def _close_leaked_zmq_streams(loop) -> None:
+    """Close ZMQStreams still registered on ``loop``.
+
+    ``context.destroy()`` closes sockets directly, which leaves the fd handlers of
+    any still-open ``ZMQStream`` registered on their IOLoop. When a later test
+    gets a new socket with the same fd number, tornado raises
+    ``ValueError: fd N added twice``. ``ZMQStream.close()`` is what removes the
+    handler, so close every stream we can find first.
+
+    Streams are discovered through the (public) ``handlers`` mapping of the
+    tornado IOLoop wrapping ``loop``: a ZMQStream registers its bound
+    ``_handle_events`` method there. This works for streams created by sync and
+    async kernel managers alike and needs no private jupyter_server attributes.
+    Only streams on this loop can be found; a stream bound to another loop is
+    out of reach.
+    """
+    if loop.is_closed() or loop.is_running():
+        # Closed: nothing can be removed. Running (e.g. in another thread): we
+        # must not block on it, and touching its handlers from here is unsafe.
+        return
+
+    async def _close() -> None:
+        handlers = getattr(tornado.ioloop.IOLoop.current(), "handlers", None)
+        if not handlers:
+            return
+        for _fileobj, handler in list(handlers.values()):
+            stream = getattr(handler, "__self__", None)
+            if (
+                isinstance(stream, ZMQStream)
+                and getattr(handler, "__name__", "") == "_handle_events"
+                and not stream.closed()
+            ):
+                stream.close()
+
+    try:
+        loop.run_until_complete(_close())
+    except (RuntimeError, OSError) as e:
+        print("ignoring stream cleanup error", e)  # noqa: T201
+
+
 @pytest.fixture(autouse=True)
 def jp_server_cleanup(jp_asyncio_loop):
     """Automatically cleans up server resources."""
@@ -411,6 +453,9 @@ def jp_server_cleanup(jp_asyncio_loop):
         jp_asyncio_loop.run_until_complete(app._cleanup())
     except (RuntimeError, SystemExit) as e:
         print("ignoring cleanup error", e)  # noqa: T201
+    # Close leaked streams so their handlers are removed from the loop before
+    # the sockets are destroyed underneath them.
+    _close_leaked_zmq_streams(jp_asyncio_loop)
     if hasattr(app, "kernel_manager"):
         app.kernel_manager.context.destroy()
     ServerApp.clear_instance()

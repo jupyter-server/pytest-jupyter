@@ -4,9 +4,12 @@ from http import HTTPStatus
 from unittest.mock import MagicMock
 
 import pytest
+import tornado.ioloop
+import zmq
 from jupyter_server.auth import Authorizer
 from jupyter_server.serverapp import ServerApp
 from tornado.websocket import WebSocketHandler
+from zmq.eventloop.zmqstream import ZMQStream
 
 from pytest_jupyter.jupyter_server import _Authorizer
 
@@ -75,3 +78,24 @@ def test_extension_environ(jp_extension_environ):
 
 def test_ioloop_fixture(io_loop):
     pass
+
+
+_LEAKED: list = []
+
+
+async def test_cleanup_leaves_stream_open(jp_serverapp):
+    """Deliberately leak an open ZMQStream; the cleanup fixture must close it."""
+    ioloop = tornado.ioloop.IOLoop.current()
+    sock = zmq.Socket(jp_serverapp.kernel_manager.context, zmq.PAIR)
+    stream = ZMQStream(sock, ioloop)
+    fd = sock.fileno()
+    assert fd in ioloop.handlers
+    _LEAKED.append((stream, ioloop, fd))
+
+
+def test_cleanup_closed_leaked_stream():
+    """Runs after the test above (file order): its stream must have been closed."""
+    assert _LEAKED, "test_cleanup_leaves_stream_open did not run first"
+    stream, ioloop, fd = _LEAKED.pop()
+    assert stream.closed()
+    assert fd not in ioloop.handlers
